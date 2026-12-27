@@ -1,5 +1,7 @@
 # GeoAgentBench
 
+[Reference corrections and offline tests for tasks 6, 11, 30, 37, 40 and 42 / 六项参考结果修正与离线测试](docs/reference-corrections.md)
+
 GeoAgentBench is a benchmark framework for evaluating the capabilities of Large Language Models (LLMs) in geospatial tasks. It includes a series of geospatial analysis tasks, supporting multiple Agent architectures (e.g., ReAct, Plan & Solve) and various models.
 
 GeoAgentBench 是一个用于评估大语言模型（LLM）在地理空间任务中能力的基准测试框架。它包含了一系列地理分析任务，支持多种 Agent 架构（如 ReAct, Plan & Solve）和多种模型。

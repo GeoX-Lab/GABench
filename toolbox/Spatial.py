@@ -11,7 +11,7 @@ from sklearn.preprocessing import StandardScaler, MinMaxScaler
 import libpysal
 import esda
 import rasterio
-from rasterio.transform import from_bounds, from_origin
+from rasterio.transform import from_bounds
 from rasterio.mask import mask
 from pykrige.ok import OrdinaryKriging
 from scipy.stats import gaussian_kde
@@ -40,7 +40,7 @@ def density_clusters(
     output_name: str,
 ) -> Dict[str, Any]:
     """
-    Perform density-based clustering (HDBSCAN) to assign cluster labels.
+    Cluster points with HDBSCAN in input coordinates. Noise has CLUSTER_ID -1.
 
     Args:
         input_path: Path to input point data (.geojson/.shp).
@@ -54,8 +54,16 @@ def density_clusters(
     gdf = gpd.read_file(ip)
     # Extract coordinates and perform HDBSCAN clustering
     coords = np.vstack([gdf.geometry.x.values, gdf.geometry.y.values]).T
-    clusterer = HDBSCAN(min_cluster_size=int(min_cluster_size))
-    labels = clusterer.fit_predict(coords)
+    # HDBSCAN can resolve equal distances according to input order. Fit in
+    # canonical XY order, number clusters by their first point, then undo the sort.
+    order = np.lexsort((coords[:, 1], coords[:, 0]))
+    clusterer = HDBSCAN(min_cluster_size=int(min_cluster_size), n_jobs=1, copy=True)
+    raw = clusterer.fit_predict(coords[order])
+    ids, first = np.unique(raw[raw >= 0], return_index=True)
+    mapping = dict(zip(ids[first.argsort()], range(len(ids))))
+    mapping[-1] = -1
+    labels = np.empty_like(raw)
+    labels[order] = [mapping[label] for label in raw]
     # Write cluster labels to new GeoDataFrame and save
     gdf_out = gdf.copy()
     gdf_out["CLUSTER_ID"] = labels
@@ -119,13 +127,50 @@ def multivariate_clusters(
     gpd.GeoDataFrame(out, geometry="geometry", crs=gdf.crs).to_file(out_path, driver="GeoJSON")
     return {"output_path": out_path}
 
+def _triangle_visibility(observer, target, obstacles, points_crs):
+    """Two-sided Möller–Trumbore intersections on the open sight segment."""
+    from pyproj import Transformer
+
+    if not points_crs or not obstacles.get("crs"):
+        raise ValueError("Specify both point and obstacle coordinate systems")
+    faces = np.asarray(obstacles.get("triangles"), dtype=float)
+    if faces.ndim != 3 or faces.shape[1:] != (3, 3) or not len(faces) or not np.isfinite(faces).all():
+        raise ValueError("Expected nonempty finite XYZ triangles")
+    transform = Transformer.from_crs(points_crs, obstacles["crs"], always_xy=True)
+    endpoints = np.asarray([observer, target], dtype=float).copy()
+    # Heights share a vertical datum. Only transform the horizontal coordinates.
+    endpoints[:, :2] = np.column_stack(transform.transform(*endpoints[:, :2].T, errcheck=True))
+    if not np.isfinite(endpoints).all():
+        raise ValueError("Expected finite XYZ endpoints")
+    start, end = endpoints
+    direction = end - start
+    a, b, c = faces.transpose(1, 0, 2)
+    edge1, edge2 = b - a, c - a
+    p = np.cross(direction, edge2)
+    det = (edge1 * p).sum(axis=1)
+    eps = 1e-9
+    # Skip parallel and degenerate triangles before dividing.
+    keep = np.abs(det) > 1e-12
+    offset = start - a[keep]
+    q = np.cross(offset, edge1[keep])
+    u = (offset * p[keep]).sum(axis=1) / det[keep]
+    v = (direction * q).sum(axis=1) / det[keep]
+    t = (edge2[keep] * q).sum(axis=1) / det[keep]
+    hits = t[(u >= -eps) & (v >= -eps) & (u + v <= 1 + eps) & (t > eps) & (t < 1 - eps)]
+    if not len(hits):
+        return {"visible": True}
+    return {"visible": False, "blocking_point": (start + hits.min() * direction).tolist(),
+            "crs": obstacles["crs"]}
+
+
 # @mcp.tool()
 def check_line_of_sight(
     observer: List[float],
     target: List[float],
     obstacles_path: str,
     output_name: str,
-    distance_threshold: float = 2.0
+    distance_threshold: float = 2.0,
+    points_crs: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Analyze 3D line-of-sight between observer and target, considering building obstacles.
@@ -133,9 +178,11 @@ def check_line_of_sight(
     Args:
         observer: Observer coordinates [x, y, z].
         target: Target coordinates [x, y, z].
-        obstacles_path: Path to the JSON file containing obstacle points.
+        obstacles_path: JSON from extract_obstacle_vertices. Use as_triangles=True for surfaces.
         output_name: Output filename for results (must end with .json).
-        distance_threshold: 2D distance threshold to consider an obstacle relevant (meters).
+        distance_threshold: Horizontal radius for legacy point lists only (same projected CRS).
+        points_crs: CRS of both endpoints, required for triangle surfaces. Ignore
+            endpoint contact but include walls of buildings supporting either endpoint.
 
     Returns:
         Dictionary containing visibility status and path to detailed results.
@@ -156,7 +203,12 @@ def check_line_of_sight(
     Ax, Ay, Az = observer
     Bx, By, Bz = target
 
-    if np.hypot(Bx - Ax, By - Ay) < 1e-6:
+    if isinstance(building_pts, dict):
+        stats = _triangle_visibility(observer, target, building_pts, points_crs)
+        visible = stats["visible"]
+    elif not building_pts:
+        raise ValueError("Empty obstacle list cannot establish visibility")
+    elif np.hypot(Bx - Ax, By - Ay) < 1e-6:
         stats = {"visible": True, "message": "Observer and target coincide"}
         visible = True
     else:
@@ -385,8 +437,8 @@ def calculate_bandwidth(input_path: str) -> Dict[str, Any]:
     n = coords.shape[0]
     d = coords.shape[1]
     
-    # Calculate standard deviation of coordinates
-    sigma = np.std(coords)
+    # Pool within-axis variances. A common mean would mix latitude and longitude.
+    sigma = np.sqrt(np.var(coords, axis=0).mean())
     
     # Scott's Rule formula: n^(-1/(d+4)) * sigma
     scotts_bandwidth = n ** (-1.0 / (d + 4)) * sigma
@@ -415,7 +467,9 @@ def compute_kernel_density(input_path: str, bandwidth: float, grid_res: int, out
     gdf = gpd.read_file(ip)
     # 依据数据范围构造规则网格
     x_min, y_min, x_max, y_max = gdf.total_bounds
-    xx, yy = np.meshgrid(np.linspace(x_min, x_max, grid_res), np.linspace(y_min, y_max, grid_res))
+    transform = from_bounds(x_min, y_min, x_max, y_max, grid_res, grid_res)
+    centers = np.arange(grid_res) + 0.5
+    xx, yy = np.meshgrid(x_min + transform.a * centers, y_max + transform.e * centers)
     # 组装点坐标用于 KDE 拟合
     coords = np.vstack([gdf.geometry.x.values, gdf.geometry.y.values]).T
     kde = KernelDensity(bandwidth=float(bandwidth), metric="euclidean")
@@ -423,8 +477,6 @@ def compute_kernel_density(input_path: str, bandwidth: float, grid_res: int, out
     grid_coords = np.vstack([xx.ravel(), yy.ravel()]).T
     # 计算概率密度并重塑为网格
     z = np.exp(kde.score_samples(grid_coords)).reshape(xx.shape).astype(np.float32)
-    # 按边界生成仿射变换，使栅格空间定位与数据一致
-    transform = from_bounds(x_min, y_min, x_max, y_max, z.shape[1], z.shape[0])
     meta = {
         "driver": "GTiff",
         "dtype": "float32",
@@ -782,24 +834,15 @@ def sample_slope_aspect_at_points(
             raise ValueError(f"Slope raster must be single-band; got {slope_src.count}")
         if aspect_src.count != 1:
             raise ValueError(f"Aspect raster must be single-band; got {aspect_src.count}")
-        slope_arr = slope_src.read(1)
-        aspect_arr = aspect_src.read(1)
-        height, width = slope_arr.shape
-        xmin, ymin, xmax, ymax = gdf.total_bounds
-        xres = (xmax - xmin) / width
-        yres = (ymax - ymin) / height
-        transform = from_origin(xmin, ymax, xres, yres)
-        slope_vals, aspect_vals = [], []
-        for geom in gdf.geometry:
-            x, y = geom.x, geom.y
-            col = int((x - transform.c) / transform.a)
-            row = int((y - transform.f) / transform.e)
-            if 0 <= row < height and 0 <= col < width:
-                slope_vals.append(float(slope_arr[row, col]))
-                aspect_vals.append(float(aspect_arr[row, col]))
-            else:
-                slope_vals.append(float('nan'))
-                aspect_vals.append(float('nan'))
+        def sample(src):
+            rows, cols = rasterio.transform.rowcol(src.transform, gdf.geometry.x, gdf.geometry.y)
+            inside = (rows >= 0) & (rows < src.height) & (cols >= 0) & (cols < src.width)
+            values = np.full(len(gdf), np.nan)
+            grid = src.read(1, masked=True).astype(float).filled(np.nan)
+            values[inside] = grid[rows[inside], cols[inside]]
+            return values
+
+        slope_vals, aspect_vals = sample(slope_src), sample(aspect_src)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_path = _get_out_path(output_name)
@@ -826,7 +869,7 @@ def calculate_group_statistics(
     metric: str = "mean"
 ) -> Dict[str, Any]:
     """
-    Compute grouped statistics from a sampled table and save to CSV.
+    Compute grouped slope and aspect statistics. Mean aspect is circular (degrees).
 
     Args:
         csv_path: Path to a CSV file containing numeric measurement columns and an optional grouping column.
@@ -859,6 +902,13 @@ def calculate_group_statistics(
         else:
             flat_cols.append(c)
     stats.columns = flat_cols
+    if metric == "mean":
+        angle = np.deg2rad(df["aspect"])
+        direction = pd.DataFrame({"x": np.cos(angle), "y": np.sin(angle)})
+        means = direction.groupby(df[group_field_name]).mean()
+        azimuth = np.degrees(np.arctan2(means.y, means.x)) % 360
+        azimuth = azimuth.mask(np.hypot(means.x, means.y) < 1e-12)
+        stats["aspect_mean"] = azimuth.to_numpy() % 360
 
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
     out_path = _get_out_path(output_name)
@@ -953,7 +1003,7 @@ def calculate_area_above_threshold(
     threshold: float = 0.0,
 ) -> dict:
     """
-    Retain pixels with values > threshold within parcel boundaries, sum their area per parcel, and output a CSV.
+    Retain pixels with values > threshold within parcel boundaries, sum their area in square metres per parcel, and output a CSV.
 
     Args:
         parcels_path (str): Path to parcel vector file (.shp/.geojson), must match raster CRS.
@@ -968,42 +1018,29 @@ def calculate_area_above_threshold(
     pp = os.path.abspath(parcels_path)
     rp = os.path.abspath(raster_path)
 
-    gdf = gpd.read_file(pp)
-    gdf = gdf.copy()
-    ds = rasterio.open(rp)
-    transform = ds.transform
-    pixel_area = abs(transform.a) * abs(transform.e)
-    rb = ds.bounds
-    rb_box = box(rb.left, rb.bottom, rb.right, rb.top)
-
-    records = []
     from shapely import make_valid
-    for idx, row in gdf.iterrows():
-        geom0 = row.geometry
-        if geom0 is None or geom0.is_empty:
-            continue
-        geom0 = make_valid(geom0)
-        if geom0 is None or geom0.is_empty:
-            continue
-        gt = getattr(geom0, "geom_type", None)
-        if gt not in ("Polygon", "MultiPolygon"):
-            continue
-        if not geom0.intersects(rb_box):
-            continue
-        geom = [geom0]
-        # 裁剪出该地块对应的栅格窗口
-        data, _ = mask(ds, geom, crop=True)
-        arr = data[0]
-        # 有效像元
-        valid = np.isfinite(arr)
-        # 判定不透水像元（值 > 阈值）
-        imperv = (arr > threshold) & valid
-        count = int(imperv.sum())
-        area = float(count) * float(pixel_area)
-        pid = row.get(parcel_id_field)
-        records.append({parcel_id_field: pid, "impervious_area": area})
+    from shapely.geometry import box
 
-    ds.close()
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    gdf = gpd.read_file(pp)
+    records = []
+    with rasterio.open(rp) as ds:
+        if ds.crs is None or not ds.crs.is_projected or gdf.crs != ds.crs:
+            raise ValueError("Raster and parcels must share a projected CRS")
+        pixel_area = abs(ds.transform.determinant) * ds.crs.linear_units_factor[1] ** 2
+        bounds = box(*ds.bounds)
+        for pid, geom in zip(gdf[parcel_id_field], gdf.geometry):
+            if geom is None or geom.is_empty:
+                continue
+            geom = make_valid(geom)
+            if geom.geom_type not in ("Polygon", "MultiPolygon") or not geom.intersects(bounds):
+                continue
+            # Combine the source NoData mask with the polygon mask, even for a
+            # finite positive sentinel (e.g. 255) or a raster without NoData.
+            arr, _ = mask(ds, [geom], indexes=1, crop=True, filled=False)
+            valid = ~np.ma.getmaskarray(arr) & np.isfinite(arr.data)
+            count = np.count_nonzero(valid & (arr.data > threshold))
+            records.append({parcel_id_field: pid, "impervious_area": count * pixel_area})
 
     out_csv = _get_out_path(output_name)
     import pandas as pd
