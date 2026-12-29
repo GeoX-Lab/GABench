@@ -1,10 +1,39 @@
 # GeoAgentBench
 
-[Reference corrections and offline tests for tasks 6, 11, 30, 37, 40 and 42 / 六项参考结果修正与离线测试](docs/reference-corrections.md)
+[Paper / 论文](https://doi.org/10.1080/10095020.2026.2736957) · [Citation / 引用](#citation) · [Data / 数据下载](#data) · [Reference corrections / 六项修复说明](docs/reference-corrections.md)
 
 GeoAgentBench is a benchmark framework for evaluating the capabilities of Large Language Models (LLMs) in geospatial tasks. It includes a series of geospatial analysis tasks, supporting multiple Agent architectures (e.g., ReAct, Plan & Solve) and various models.
 
 GeoAgentBench 是一个用于评估大语言模型（LLM）在地理空间任务中能力的基准测试框架。它包含了一系列地理分析任务，支持多种 Agent 架构（如 ReAct, Plan & Solve）和多种模型。
+
+<a id="data"></a>
+## Data download / 数据下载
+
+**[Baidu Netdisk / 百度网盘](https://pan.baidu.com/s/1ATDi8kYGusV1eX9WJBWZ5w?pwd=qe9f)** · Extraction code / 提取码 `qe9f`
+
+<a id="citation"></a>
+## Paper and citation / 论文与引用
+
+**[GeoAgentBench: A Dynamic Execution Benchmark for Tool-Augmented Agents in Spatial Analysis](https://doi.org/10.1080/10095020.2026.2736957)**
+
+Bo Yu, Cheng Yang, Dongyang Hou, Chengfu Liu, Jiayao Liu, Chi Wang, Zhiming Zhang, Haifeng Li, and Wentao Yang
+
+*Geo-spatial Information Science* (2026) · [DOI 10.1080/10095020.2026.2736957](https://doi.org/10.1080/10095020.2026.2736957)
+
+If you use GeoAgentBench in your research, please cite the paper and report the Git commit you evaluated.
+
+如果研究中使用了 GeoAgentBench，请引用本文，并注明实验所用的 Git 提交号。
+
+```bibtex
+@article{yu2026geoagentbench,
+  title   = {{GeoAgentBench}: A Dynamic Execution Benchmark for Tool-Augmented Agents in Spatial Analysis},
+  author  = {Yu, Bo and Yang, Cheng and Hou, Dongyang and Liu, Chengfu and Liu, Jiayao and Wang, Chi and Zhang, Zhiming and Li, Haifeng and Yang, Wentao},
+  journal = {Geo-spatial Information Science},
+  year    = {2026},
+  doi     = {10.1080/10095020.2026.2736957},
+  url     = {https://doi.org/10.1080/10095020.2026.2736957}
+}
+```
 
 ---
 
