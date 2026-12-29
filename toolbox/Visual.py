@@ -326,7 +326,8 @@ def create_multilayer_map(
             - data: Path to file (.shp, .geojson, .tif).
             - type: 'vector' or 'raster'.
             - style: Dict of parameters.
-                For vector: {column, scheme, k, cmap, color, facecolor, hatch, alpha, label, linewidth, edgecolor}
+                For vector: {column, scheme, k, cmap, color, facecolor, hatch, alpha, label, linewidth, edgecolor}.
+                For clusters set noise_value=-1 to draw noise separately in grey.
                 For raster: {bands, cmap, alpha, stretch, vmin, vmax, label}
         output_name: Output filename.
         title: Map title.
@@ -344,7 +345,7 @@ def create_multilayer_map(
     for layer in layers:
         data_path = layer.get("data")
         ltype = layer.get("type", "vector")
-        style = layer.get("style", {})
+        style = layer.get("style", {}).copy()
         label = style.get("label")
 
         if ltype == "vector":
@@ -356,6 +357,15 @@ def create_multilayer_map(
                     gdf.crs = None
 
             column = style.get("column")
+            noise_value = style.pop("noise_value", None)
+            if column and noise_value is not None:
+                noise = gdf[column] == noise_value
+                if noise.any():
+                    gdf[noise].plot(ax=ax, color="dimgray", markersize=1, alpha=0.25)
+                    legend_handles.append(mpatches.Patch(facecolor="dimgray", label="Noise"))
+                gdf = gdf[~noise].copy()
+                if gdf.empty:
+                    continue
             if column:
                  try:
                      import pandas as pd

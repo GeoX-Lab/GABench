@@ -33,6 +33,16 @@ def _get_out_path(name: str, base_dir: str = OUTPUT_DIR) -> str:
 
 # mcp = FastMCP()
 
+def _terrain_gradient(src, band):
+    """World-coordinate elevation derivatives, including rotated affine grids."""
+    z = src.read(band, masked=True).astype(np.float64).filled(np.nan)
+    dz_row, dz_col = np.gradient(z)
+    inv = ~src.transform
+    dz_east = inv.a * dz_col + inv.d * dz_row
+    dz_north = inv.b * dz_col + inv.e * dz_row
+    return dz_east, dz_north
+
+
 # @mcp.tool()
 def compute_slope(raster_path: str, output_name: str, band: int = 1) -> Dict[str, Any]:
     """
@@ -54,13 +64,7 @@ def compute_slope(raster_path: str, output_name: str, band: int = 1) -> Dict[str
     with rasterio.open(raster_path) as src:
         if not (1 <= band <= src.count):
             raise ValueError(f"Invalid band index: {band}. Raster has {src.count} band(s).")
-        data = src.read(band, masked=True)
-        imarray = np.asarray(data, dtype=np.float64)
-        if np.ma.isMaskedArray(data):
-            imarray = np.where(np.ma.getmaskarray(data), np.nan, np.ma.filled(data, np.nan))
-        imarray = -imarray
-        height, width = imarray.shape
-        grad_y, grad_x = np.gradient(imarray, height, width)
+        grad_x, grad_y = _terrain_gradient(src, band)
         slope_deg = np.degrees(np.arctan(np.hypot(grad_x, grad_y)))
 
         profile = src.profile.copy()
@@ -76,7 +80,7 @@ def compute_slope(raster_path: str, output_name: str, band: int = 1) -> Dict[str
 # @mcp.tool()
 def compute_aspect(raster_path: str, output_name: str, band: int = 1) -> Dict[str, Any]:
     """
-    Compute aspect raster from a specified band of a raster file.
+    Compute downslope azimuth clockwise from north in degrees, excluding flats.
 
     Args:
         raster_path: Path to the input raster TIFF file.
@@ -94,15 +98,10 @@ def compute_aspect(raster_path: str, output_name: str, band: int = 1) -> Dict[st
     with rasterio.open(raster_path) as src:
         if not (1 <= band <= src.count):
             raise ValueError(f"Invalid band index: {band}. Raster has {src.count} band(s).")
-        data = src.read(band, masked=True)
-        imarray = np.asarray(data, dtype=np.float64)
-        if np.ma.isMaskedArray(data):
-            imarray = np.where(np.ma.getmaskarray(data), np.nan, np.ma.filled(data, np.nan))
-        imarray = -imarray
-        height, width = imarray.shape
-        grad_y, grad_x = np.gradient(imarray, height, width)
-        aspect_rad = np.arctan2(-grad_y, grad_x)
-        aspect_deg = np.degrees(aspect_rad) % 360.0
+        grad_x, grad_y = _terrain_gradient(src, band)
+        # Downslope azimuth clockwise from north. Flat cells have no aspect.
+        aspect_deg = np.degrees(np.arctan2(-grad_x, -grad_y)) % 360.0
+        aspect_deg[(grad_x == 0) & (grad_y == 0)] = np.nan
 
         profile = src.profile.copy()
         profile.update({"dtype": "float32", "count": 1, "nodata": np.nan})

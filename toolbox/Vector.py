@@ -8,6 +8,7 @@ import pandas as pd
 import rasterio
 from shapely.geometry import Polygon, Point
 import math
+import json
 import re
 # from fastmcp import FastMCP
 
@@ -791,7 +792,8 @@ def generate_random_points(
     output_name: str,
     target_crs: str = None,
     label_field: Optional[str] = None,
-    label_value: Any = 1
+    label_value: Any = 1,
+    random_state: int = 42,
 ) -> Dict[str, Any]:
     """
     Overview:
@@ -806,6 +808,7 @@ def generate_random_points(
         target_crs: Optional target CRS; reference layer is reprojected if needed.
         label_field: Optional attribute name to add to the output points.
         label_value: Value to assign when label_field is provided.
+        random_state: Local sampling seed (default 42).
 
     Returns:
         Dict with:
@@ -821,46 +824,36 @@ def generate_random_points(
     if target_crs and gdf_ref.crs != target_crs:
         gdf_ref = gdf_ref.to_crs(target_crs)
     
-    # Use unary_union to treat as one area
-    geom = gdf_ref.geometry.unary_union
-    
+    from shapely import contains_xy
+
+    if num_points < 1:
+        raise ValueError("num_points must be positive")
+    geom = gdf_ref.geometry.union_all()
+    if geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon") or geom.area <= 0:
+        raise ValueError("Sampling requires polygons with positive area")
+
+    rng = np.random.default_rng(random_state)
+    parts = list(geom.geoms) if geom.geom_type == "MultiPolygon" else [geom]
+    # GEOS may return the components in a different order.
+    parts.sort(key=lambda part: (part.bounds, part.area, part.normalize().wkb))
+    areas = np.array([part.area for part in parts])
+    counts = rng.multinomial(num_points, areas / areas.sum())
     points = []
-    if geom is not None and not geom.is_empty:
-        if geom.geom_type == 'MultiPolygon':
-            parts = list(geom.geoms)
-            areas = [p.area for p in parts]
-            total_area = sum(areas)
-            if total_area > 0:
-                probs = [a/total_area for a in areas]
-                counts = np.random.multinomial(num_points, probs)
-                for part, count in zip(parts, counts):
-                    if count > 0:
-                        minx, miny, maxx, maxy = part.bounds
-                        attempts = 0
-                        max_attempts = count * 100
-                        generated = 0
-                        while generated < count and attempts < max_attempts:
-                            x = np.random.uniform(minx, maxx)
-                            y = np.random.uniform(miny, maxy)
-                            p = Point(x, y)
-                            if part.contains(p):
-                                points.append(p)
-                                generated += 1
-                            attempts += 1
-        elif geom.geom_type == 'Polygon':
-            minx, miny, maxx, maxy = geom.bounds
-            attempts = 0
-            max_attempts = num_points * 100
-            generated = 0
-            while generated < num_points and attempts < max_attempts:
-                x = np.random.uniform(minx, maxx)
-                y = np.random.uniform(miny, maxy)
-                p = Point(x, y)
-                if geom.contains(p):
-                    points.append(p)
-                    generated += 1
-                attempts += 1
-    
+    for part, count in zip(parts, counts):
+        if not count:
+            continue
+        xmin, ymin, xmax, ymax = part.bounds
+        remaining = int(count)
+        for _ in range(1000):
+            xy = rng.uniform([xmin, ymin], [xmax, ymax], size=(max(32, 2 * remaining), 2))
+            accepted = xy[contains_xy(part, xy[:, 0], xy[:, 1])][:remaining]
+            points.extend(Point(x, y) for x, y in accepted)
+            remaining -= len(accepted)
+            if not remaining:
+                break
+        if remaining:
+            raise ValueError("Sampling failed to reach the requested point count")
+
     gdf_points = gpd.GeoDataFrame(geometry=points, crs=gdf_ref.crs)
     if label_field is not None:
         gdf_points[label_field] = label_value
@@ -918,7 +911,7 @@ def calculate_deforestation_percentage(
 def calculate_flood_damage_costs(
     buildings_stats_path: str,
     output_name: str,
-    mean_field: str = "MEAN_gridcode",
+    mean_field: str = "prediction_mean",
     cost_field: str = "DmgCost",
     area_field: str | None = None,
 ) -> Dict[str, Any]:
@@ -933,7 +926,7 @@ def calculate_flood_damage_costs(
     Args:
         buildings_stats_path: Path to building polygon data containing the mean field.
         output_name: Output filename (must end with .shp).
-        mean_field: Name of the mean field, default "MEAN_gridcode".
+        mean_field: Name of the mean field, default "prediction_mean" from zonal_statistics.
         cost_field: Name of the output damage cost field, default "DmgCost".
         area_field: Name of the area field (if provided, its value is used, assumed to be in square kilometers; if not provided, geometric area in m² is converted to km²).
 
@@ -951,7 +944,7 @@ def calculate_flood_damage_costs(
     else:
         area_km2 = gdf.geometry.area.astype(float) / 1_000_000.0
     if mean_field not in gdf.columns:
-        gdf[mean_field] = 0.0
+        raise ValueError(f"Missing depth field {mean_field!r}. Available fields: {list(gdf.columns)}")
     mean_depth = gdf[mean_field].astype(float)
     costs = np.zeros(len(gdf), dtype=float)
     mask = mean_depth > 1.0
@@ -1021,64 +1014,58 @@ def extract_control_points(
 # @mcp.tool()
 def extract_obstacle_vertices(
     input_path: str,
-    output_name: str
+    output_name: str,
+    as_triangles: bool = False,
 ) -> Dict[str, Any]:
     """
-    Extract all vertices from 3D polygons as obstacle points.
+    Extract 3D obstacle vertices, including nested MultiPatch collections.
 
     Args:
-        input_path: Path to the 3D building/polygon vector file.
-        output_name: Output JSON filename (must end with .json).
-
-    Returns:
-        Dictionary containing:
-            - output_path: Path to the saved JSON file.
-            - count: Number of points extracted.
+        input_path: Building layer with Z coordinates.
+        output_name: Output JSON filename.
+        as_triangles: Preserve triangular faces and CRS for exact line-of-sight
+            checks. Requires triangulated polygons with no holes. Otherwise
+            write a flat list of XYZ vertices for point-distance checks.
     """
-    import geopandas as gpd
-    import json
-    import os
-    
-    ip = os.path.abspath(input_path)
-    # Use fiona engine to avoid WKB type 16 errors with pyogrio
-    gdf = gpd.read_file(ip, engine="fiona")
-    
-    points = []
-    
-    for geom in gdf.geometry:
-        if geom is None:
-            continue
-        # Support Polygon and MultiPolygon
-        if geom.geom_type == 'MultiPolygon':
-            geoms = geom.geoms
+    def polygons(geom):
+        if geom is None or geom.is_empty:
+            return
+        if geom.geom_type == "Polygon":
+            yield geom
+        elif geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+            for child in geom.geoms:
+                yield from polygons(child)
         else:
-            geoms = [geom]
-        
-        for g in geoms:
-            if g.geom_type == 'Polygon':
-                # Exterior
-                for coord in g.exterior.coords:
-                    if len(coord) >= 3:
-                        points.append([float(coord[0]), float(coord[1]), float(coord[2])])
-                    else:
-                        points.append([float(coord[0]), float(coord[1]), 0.0])
-                # Interiors
-                for interior in g.interiors:
-                    for coord in interior.coords:
-                        if len(coord) >= 3:
-                            points.append([float(coord[0]), float(coord[1]), float(coord[2])])
-                        else:
-                            points.append([float(coord[0]), float(coord[1]), 0.0])
-    
+            raise ValueError(f"Unsupported obstacle geometry: {geom.geom_type}")
+
+    buildings = gpd.read_file(input_path, engine="fiona")
+    obstacles = []
+    for geom in buildings.geometry:
+        for face in polygons(geom):
+            for ring in [face.exterior, *face.interiors]:
+                xyz = np.asarray(ring.coords)
+                if not face.has_z or not np.isfinite(xyz[:, :3]).all():
+                    raise ValueError("Obstacle coordinates must include finite heights")
+                if as_triangles:
+                    if len(xyz) != 4 or face.interiors:
+                        raise ValueError("Expected triangular faces without holes")
+                    obstacles.append(xyz[:3, :3].tolist())
+                else:
+                    obstacles.extend(xyz[:, :3].tolist())
+    if not obstacles:
+        raise ValueError("No 3D obstacles found")
+    if as_triangles and buildings.crs is None:
+        raise ValueError("Triangle obstacles require a CRS")
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     if not output_name.lower().endswith(".json"):
         output_name += ".json"
-        
     out_path = _get_out_path(output_name)
-    with open(out_path, 'w', encoding='utf-8') as f:
-        json.dump(points, f, indent=2)
-        
-    return {"output_path": out_path, "count": len(points)}
+    payload = ({"crs": buildings.crs.to_string(), "triangles": obstacles}
+               if as_triangles else obstacles)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, allow_nan=False)
+    return {"output_path": out_path, "count": len(obstacles)}
 
 # @mcp.tool()
 def flatten_3d_polygons(
